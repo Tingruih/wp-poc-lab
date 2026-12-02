@@ -1,0 +1,9 @@
+#!/bin/sh
+LAB="${LAB:-$(cd "$(dirname "$0")/.." && pwd)}"; export LAB
+export PHPRC="$LAB/php.ini" PHP_INI_SCAN_DIR="" HOME="$LAB/home" WP_CLI_CACHE_DIR="$LAB/home/.wp-cli/cache" WP_CLI_PACKAGES_DIR="$LAB/home/.wp-cli/packages" WP_CLI_CONFIG_PATH="$LAB/wp-cli.yml"
+WPPATH="${WP_LAB_PATH:-$LAB/site}"
+# SQLite 模式（有 db.php drop-in）用 bin/php；MySQL 模式需要 mysqli，改用 bin/php-mysqli
+PHPBIN="$LAB/bin/php"
+if [ -f "$WPPATH/wp-config.php" ] && [ ! -f "$WPPATH/wp-content/db.php" ]; then PHPBIN="$LAB/bin/php-mysqli"; fi
+[ "$PHPBIN" = "$LAB/bin/php-mysqli" ] && export PATH="$LAB/mysql/base/bin:$PATH"
+exec "$PHPBIN" -c "$LAB/php.ini" "$LAB/bin/wp-cli.phar" --path="$WPPATH" "$@"

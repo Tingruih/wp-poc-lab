@@ -1,0 +1,2 @@
+instance-id: LABMARKER_META
+ami-id: ami-localtest

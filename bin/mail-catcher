@@ -1,0 +1,4 @@
+#!/bin/sh
+# php sendmail_path 替身：把信件存進 $LAB/mail/，不送出
+d="${LAB:-$(cd "$(dirname "$0")/.." && pwd)}/mail"; mkdir -p "$d"
+cat > "$d/$(date +%Y%m%d-%H%M%S)-$$.eml"

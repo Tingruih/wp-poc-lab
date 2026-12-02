@@ -1,0 +1,357 @@
+#!/bin/sh
+# WordPress 外掛 PoC 乾淨測試 lab 主控指令。執行 `lab help` 看用法。
+set -eu
+LAB="$(cd "$(dirname "$0")/.." && pwd)"; export LAB
+export HOME="$LAB/home" TMPDIR="$LAB/tmp/" PHPRC="$LAB/php.ini" PHP_INI_SCAN_DIR=""
+export XDG_CONFIG_HOME="$LAB/home/.config" XDG_CACHE_HOME="$LAB/home/.cache" XDG_DATA_HOME="$LAB/home/.local/share"
+export WP_CLI_CACHE_DIR="$LAB/home/.wp-cli/cache" WP_CLI_PACKAGES_DIR="$LAB/home/.wp-cli/packages" WP_CLI_CONFIG_PATH="$LAB/wp-cli.yml"
+export PATH="$LAB/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+HOST=127.0.0.1; WP_PORT=8090; TARGET_PORT=8891; MYSQL_PORT=33306
+URL="http://$HOST:$WP_PORT"
+SITE="$LAB/site"; TPL="$LAB/template/wordpress"; RUN="$LAB/run"
+MYS="$LAB/mysql"; MBASE="$MYS/base"; MDATA="$MYS/data"; MTPL="$MYS/template-data"
+MANIFEST_SQLITE="$LAB/template/MANIFEST.sha256"; MANIFEST_MYSQL="$LAB/template/MANIFEST.mysql.sha256"
+PY=/usr/bin/python3
+
+die() { echo "錯誤：$*" >&2; exit 1; }
+wpq() { "$LAB/bin/wp" "$@" 2>&1 | grep -v -e 'wp_update_' -e 'wp_version_check' || true; }
+
+# 目前站台的資料庫模式：有 db.php drop-in 是 sqlite，否則是 mysql
+db_mode() { if [ -f "$SITE/wp-content/db.php" ]; then echo sqlite; else echo mysql; fi; }
+php_bin() { if [ "$(db_mode)" = mysql ]; then echo "$LAB/bin/php-mysqli"; else echo "$LAB/bin/php"; fi; }
+
+pids_on() { lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null || true; }
+is_up() { [ -n "$(pids_on "$1")" ]; }
+kill_port() {
+  for p in $(pids_on "$1"); do
+    # 只殺本 lab 啟動的程序
+    if ps -o command= -p "$p" | grep -q -e "$LAB/bin/php" -e "$LAB/scripts/target_server.py" -e "$MBASE/bin/mysqld"; then kill "$p" 2>/dev/null || true; fi
+  done
+  i=0; while is_up "$1" && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done
+  is_up "$1" && die "port $1 仍有非本 lab 的程序在監聽：$(pids_on "$1")" || true
+}
+
+# ── MySQL（lab 自帶 mysqld，資料與 socket 都在 lab 內，只綁 127.0.0.1）──
+# MySQL 檔案存取模式（lab reset --mysql --file=…；存於 mysql/file-mode，預設 off）
+#   off ：secure-file-priv=NULL，且 lab 帳號無 FILE 權限（最嚴，近似一般託管）
+#   dir ：secure-file-priv=mysql/files，且 lab 帳號有 FILE 權限（只能讀寫該目錄）
+#   open：secure-file-priv 空字串（不限制），且 lab 帳號有 FILE 權限（mysqld 能讀寫的任何路徑）
+file_mode() { m=$(cat "$MYS/file-mode" 2>/dev/null || true); case "$m" in dir|open) echo "$m";; *) echo off;; esac; }
+file_priv_opt() { case "$(file_mode)" in dir) echo "--secure-file-priv=$MYS/files";; open) echo "--secure-file-priv=";; *) echo "--secure-file-priv=NULL";; esac; }
+
+mysqld_args() { # datadir
+  echo --no-defaults --basedir="$MBASE" --datadir="$1" --socket="$RUN/mysql.sock" --mysqlx=OFF \
+       --bind-address=$HOST --port=$MYSQL_PORT --pid-file="$RUN/mysqld.pid" --log-error="$LAB/logs/mysql-error.log" \
+       --tmpdir="$LAB/tmp" $(file_priv_opt)
+}
+need_mysql_bins() { [ -x "$MBASE/bin/mysqld" ] || die "找不到 $MBASE/bin/mysqld，先執行 lab setup-mysql"; [ -x "$LAB/bin/php-mysqli" ] || die "找不到 bin/php-mysqli，先執行 lab setup-mysql"; }
+mysql_client() { "$MBASE/bin/mysql" --no-defaults -uroot -S "$RUN/mysql.sock" "$@"; }
+
+mysql_start() { # [datadir]
+  need_mysql_bins
+  is_up $MYSQL_PORT && { echo "MySQL 已在 $HOST:$MYSQL_PORT 執行"; return; }
+  d=${1:-$MDATA}; [ -d "$d/mysql" ] || die "找不到 MySQL 資料目錄 ${d}（先 lab reset --mysql）"
+  # shellcheck disable=SC2046
+  nohup "$MBASE/bin/mysqld" $(mysqld_args "$d") >>"$LAB/logs/mysql-server.log" 2>&1 &
+  i=0; until "$MBASE/bin/mysqladmin" --no-defaults -uroot -S "$RUN/mysql.sock" ping >/dev/null 2>&1 || [ $i -ge 120 ]; do sleep 0.5; i=$((i+1)); done
+  "$MBASE/bin/mysqladmin" --no-defaults -uroot -S "$RUN/mysql.sock" ping >/dev/null 2>&1 || die "MySQL 啟動失敗，看 logs/mysql-error.log"
+  echo "MySQL 已啟動：$HOST:${MYSQL_PORT}（只綁 ${HOST}，資料 ${d}）"
+}
+
+mysql_stop() {
+  is_up $MYSQL_PORT || return 0
+  "$MBASE/bin/mysqladmin" --no-defaults -uroot -S "$RUN/mysql.sock" shutdown >/dev/null 2>&1 || true
+  i=0; while is_up $MYSQL_PORT && [ $i -lt 60 ]; do sleep 0.5; i=$((i+1)); done
+  kill_port $MYSQL_PORT
+}
+
+cmd_start() {
+  [ -d "$SITE" ] || cmd_reset
+  is_up $WP_PORT && { echo "WordPress 已在 $URL 執行"; return; }
+  [ "$(db_mode)" = mysql ] && mysql_start
+  PHP_CLI_SERVER_WORKERS=4 nohup "$(php_bin)" -c "$LAB/php.ini" -S "$HOST:$WP_PORT" -t "$SITE" "$LAB/scripts/router.php" \
+    >>"$LAB/logs/php-server.log" 2>&1 &
+  echo $! > "$RUN/php.pid"
+  i=0; until curl -s -o /dev/null "$URL/wp-login.php" || [ $i -ge 40 ]; do sleep 0.25; i=$((i+1)); done
+  is_up $WP_PORT || die "啟動失敗，看 logs/php-server.log"
+  echo "WordPress 已啟動：$URL （只綁 ${HOST}）"
+}
+
+cmd_stop() {
+  kill_port $WP_PORT; kill_port $TARGET_PORT; mysql_stop; rm -f "$RUN"/*.pid; echo "已停止 :$WP_PORT / :$TARGET_PORT / :$MYSQL_PORT"
+}
+
+# 由 SQLite 範本樹衍生 MySQL 站台樹：拿掉 sqlite 外掛／db.php／資料庫目錄，換上 MySQL 版 wp-config
+derive_mysql_tree() { # dir
+  rm -f "$1/wp-content/db.php"; rm -rf "$1/wp-content/plugins/sqlite-database-integration" "$1/wp-content/database"
+  cp "$LAB/template/wp-config-mysql.php" "$1/wp-config.php"
+}
+
+cmd_reset() { # [--mysql|--sqlite] [--file=off|dir|open]（預設 sqlite、file=off）
+  mode=sqlite; fmode=off
+  for a in "$@"; do
+    case "$a" in
+      --mysql) mode=mysql;; --sqlite) mode=sqlite;;
+      --file=off|--file=dir|--file=open) fmode=${a#--file=};;
+      *) die "用法：lab reset [--mysql|--sqlite] [--file=off|dir|open]";;
+    esac
+  done
+  [ $mode = sqlite ] && [ $fmode != off ] && die "--file 只適用於 --mysql"
+  if [ $mode = mysql ]; then
+    need_mysql_bins; [ -d "$MTPL/mysql" ] || die "MySQL 範本尚未建立，先執行 lab rebuild-mysql-template"
+  else
+    [ -f "$TPL/wp-content/database/lab.sqlite" ] || die "範本尚未建立，先執行 lab rebuild-template"
+  fi
+  was_up=0; is_up $WP_PORT && was_up=1
+  tgt_up=0; is_up $TARGET_PORT && tgt_up=1
+  cmd_stop >/dev/null
+  rm -rf "$SITE" "$MDATA"; cp -Rp "$TPL" "$SITE"
+  if [ $mode = mysql ]; then
+    derive_mysql_tree "$SITE"; cp -Rp "$MTPL" "$MDATA"
+    echo "$fmode" > "$MYS/file-mode"; rm -rf "$MYS/files"; [ $fmode = dir ] && mkdir -p "$MYS/files"
+    if [ $fmode != off ]; then # 授與 FILE 權限（全域權限，存在 datadir 內，reset 會重置）
+      mysql_start >/dev/null
+      mysql_client -e "GRANT FILE ON *.* TO 'lab'@'localhost'; GRANT FILE ON *.* TO 'lab'@'127.0.0.1';"
+      mysql_stop
+    fi
+  fi
+  rm -rf "$LAB/tmp/"* "$LAB/cookies/"* "$LAB/mail/"*
+  for f in wp-debug.log php-error.log php-server.log target-requests.log target-server.log mysql-error.log mysql-server.log; do : > "$LAB/logs/$f"; done
+  echo "site/ 已從乾淨範本重建（資料庫：${mode}$([ $mode = mysql ] && echo "，MySQL 檔案存取：$fmode")；cookies、mail、logs 已清空）"
+  [ $was_up = 1 ] && cmd_start || true
+  [ $tgt_up = 1 ] && cmd_target start || true
+}
+
+cmd_rebuild_template() {
+  is_up $WP_PORT && die "請先 lab stop"
+  rm -f "$TPL/wp-content/database/"*.sqlite "$TPL/wp-content/database/.ht.sqlite"
+  W() { WP_LAB_PATH="$TPL" "$LAB/bin/wp" "$@" 2>&1 | grep -v -e 'wp_update_' -e 'wp_version_check' || true; }
+  W core install --url="$URL" --title="WP PoC Lab" --admin_user=admin --admin_password=lab-admin \
+    --admin_email=admin@lab.test --skip-email
+  for r in editor author contributor subscriber; do
+    W user create "$r" "$r@lab.test" --role="$r" --user_pass="lab-$r"
+  done
+  W plugin activate sqlite-database-integration
+  W rewrite structure '/%postname%/'
+  W option update blog_public 0
+  W option update users_can_register 0
+  W post create --post_type=post --post_status=publish --post_title='Lab sample post' --post_content='LABMARKER_POST'
+  W post create --post_type=page --post_status=publish --post_title='Lab sample page' --post_content='LABMARKER_PAGE'
+  ( cd "$TPL" && find . -type f ! -path './wp-content/database/*' ! -path './wp-content/uploads/*' -print0 \
+      | sort -z | xargs -0 shasum -a 256 ) > "$LAB/template/MANIFEST.sha256"
+  echo "範本已重建，manifest：template/MANIFEST.sha256（$(wc -l < "$LAB/template/MANIFEST.sha256" | tr -d ' ') 檔）"
+}
+
+cmd_rebuild_mysql_template() {
+  need_mysql_bins
+  is_up $WP_PORT && die "請先 lab stop"; is_up $MYSQL_PORT && die "請先 lab stop（:$MYSQL_PORT 仍在監聽）"
+  rm -rf "$MTPL"; mkdir -p "$MTPL"
+  # shellcheck disable=SC2046
+  "$MBASE/bin/mysqld" $(mysqld_args "$MTPL") --initialize-insecure >>"$LAB/logs/mysql-server.log" 2>&1 || die "mysqld --initialize 失敗，看 logs/mysql-server.log、mysql-error.log"
+  mysql_start "$MTPL"
+  mysql_client -e "CREATE DATABASE lab CHARACTER SET utf8mb4;
+    CREATE USER 'lab'@'localhost' IDENTIFIED BY 'lab'; CREATE USER 'lab'@'127.0.0.1' IDENTIFIED BY 'lab';
+    GRANT ALL ON lab.* TO 'lab'@'localhost'; GRANT ALL ON lab.* TO 'lab'@'127.0.0.1';"
+  tree="$LAB/tmp/mysql-tree"; rm -rf "$tree"; cp -Rp "$TPL" "$tree"; derive_mysql_tree "$tree"
+  W() { WP_LAB_PATH="$tree" "$LAB/bin/wp" "$@" 2>&1 | grep -v -e 'wp_update_' -e 'wp_version_check' || true; }
+  W core install --url="$URL" --title="WP PoC Lab" --admin_user=admin --admin_password=lab-admin \
+    --admin_email=admin@lab.test --skip-email
+  for r in editor author contributor subscriber; do
+    W user create "$r" "$r@lab.test" --role="$r" --user_pass="lab-$r"
+  done
+  W rewrite structure '/%postname%/'
+  W option update blog_public 0
+  W option update users_can_register 0
+  W post create --post_type=post --post_status=publish --post_title='Lab sample post' --post_content='LABMARKER_POST'
+  W post create --post_type=page --post_status=publish --post_title='Lab sample page' --post_content='LABMARKER_PAGE'
+  ( cd "$tree" && find . -type f ! -path './wp-content/uploads/*' -print0 | sort -z | xargs -0 shasum -a 256 ) > "$MANIFEST_MYSQL"
+  rm -rf "$tree"
+  mysql_stop
+  echo "MySQL 範本已重建：mysql/template-data，manifest：template/MANIFEST.mysql.sha256（$(wc -l < "$MANIFEST_MYSQL" | tr -d ' ') 檔）"
+}
+
+# 下載並以固定雜湊驗證 MySQL 與帶 mysqli 的 php（只寫入 lab/ 內）
+cmd_setup_mysql() {
+  MYSQL_VER=8.4.13
+  MYSQL_URL="https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-$MYSQL_VER-macos15-arm64.tar.gz"
+  MYSQL_SHA=f324f8950e24d4147470bbc6a6ef0b90ef93b91d3fc74154b3d2ba085b44912a
+  PHP_URL="https://dl.static-php.dev/static-php-cli/bulk/php-8.4.8-cli-macos-aarch64.tar.gz"
+  PHP_BIN_SHA=7604e290ac5f518cec5e002fff5b972f4f9c367443aec4dd3536d261d711a304
+  mkdir -p "$MYS/dist"
+  if [ ! -x "$MYS/dist/mysql-$MYSQL_VER-macos15-arm64/bin/mysqld" ]; then
+    curl -sS -f -L --max-time 580 -o "$MYS/dist/mysql.tar.gz" "$MYSQL_URL" || die "MySQL 下載失敗"
+    [ "$(shasum -a 256 "$MYS/dist/mysql.tar.gz" | cut -d' ' -f1)" = "$MYSQL_SHA" ] || die "MySQL tarball 雜湊不符，已中止"
+    (cd "$MYS/dist" && tar xzf mysql.tar.gz)
+  fi
+  ln -sfn "dist/mysql-$MYSQL_VER-macos15-arm64" "$MYS/base"
+  if [ ! -x "$LAB/bin/php-mysqli" ]; then
+    d="$LAB/tmp/php-mysqli-dl"; rm -rf "$d"; mkdir -p "$d"
+    curl -sS -f -L --max-time 300 -o "$d/php.tgz" "$PHP_URL" || die "php 下載失敗"
+    (cd "$d" && tar xzf php.tgz)
+    [ "$(shasum -a 256 "$d/php" | cut -d' ' -f1)" = "$PHP_BIN_SHA" ] || die "php-mysqli 雜湊不符，已中止"
+    cp "$d/php" "$LAB/bin/php-mysqli"; chmod +x "$LAB/bin/php-mysqli"; rm -rf "$d"
+  fi
+  echo "完成：$("$MBASE/bin/mysqld" --version | sed 's/.*Ver //') ／ $("$LAB/bin/php-mysqli" -r 'echo "php ",PHP_VERSION," mysqli=",extension_loaded("mysqli")?"yes":"no";')"
+}
+
+cmd_sql() { # [mysql client 參數]；預設連到 lab 資料庫
+  is_up $MYSQL_PORT || die "MySQL 未啟動（lab reset --mysql && lab start）"
+  if [ $# -eq 0 ]; then mysql_client lab; else mysql_client lab "$@"; fi
+}
+
+cmd_fetch() { # slug [version]
+  [ $# -ge 1 ] || die "用法：lab fetch <slug> [version]"
+  slug=$1; ver=${2:-latest}
+  case "$slug" in *[!a-z0-9-]*) die "slug 只能是小寫英數與 -";; esac
+  d="$LAB/dl/$slug-$ver"; [ -d "$d" ] && { echo "$d 已存在"; return; }
+  mkdir -p "$d"
+  if [ "$ver" = latest ]; then zip_url="https://downloads.wordpress.org/plugin/$slug.zip"; else zip_url="https://downloads.wordpress.org/plugin/$slug.$ver.zip"; fi
+  echo "下載（WordPress.org 官方套件庫）：$zip_url"
+  curl -sS -f -L --max-time 120 -o "$d/$slug.zip" "$zip_url" || { rm -rf "$d"; die "下載失敗"; }
+  mkdir -p "$d/src"; (cd "$d/src" && unzip -q "../$slug.zip")
+  shasum -a 256 "$d/$slug.zip" | tee "$d/SHA256"
+  echo "原始碼解開於：$d/src/$slug （先讀碼，再 lab install）"
+}
+
+cmd_install() { # zip | slug [version]
+  [ $# -ge 1 ] || die "用法：lab install <plugin.zip | slug [version]>"
+  if [ -f "$1" ]; then zip=$1; else cmd_fetch "$@"; zip="$LAB/dl/$1-${2:-latest}/$1.zip"; fi
+  wpq plugin install "$zip" --activate
+  wpq plugin list --fields=name,status,version
+}
+
+cmd_login() { # user
+  u=${1:-admin}; jar="$LAB/cookies/$u.txt"; rm -f "$jar"
+  is_up $WP_PORT || die "WordPress 未啟動（lab start）"
+  curl -s -o /dev/null -c "$jar" "$URL/wp-login.php"
+  curl -s -o /dev/null -b "$jar" -c "$jar" \
+    --data-urlencode "log=$u" --data-urlencode "pwd=lab-$u" --data-urlencode "wp-submit=Log In" \
+    --data-urlencode "redirect_to=$URL/wp-admin/" --data-urlencode "testcookie=1" "$URL/wp-login.php"
+  grep -q wordpress_logged_in "$jar" || die "$u 登入失敗"
+  echo "$u 已登入，cookie jar：$jar"
+  echo "  例：curl -b $jar $URL/wp-admin/admin-ajax.php -d action=..."
+}
+
+cmd_target() { # start|stop|log|clear
+  case "${1:-start}" in
+    start)
+      is_up $TARGET_PORT && { echo "target 已在 $HOST:$TARGET_PORT"; return; }
+      nohup $PY -I "$LAB/scripts/target_server.py" $TARGET_PORT "$LAB/target/www" "$LAB/logs/target-requests.log" \
+        >>"$LAB/logs/target-server.log" 2>&1 &
+      echo $! > "$RUN/target.pid"
+      i=0; until is_up $TARGET_PORT || [ $i -ge 20 ]; do sleep 0.25; i=$((i+1)); done
+      is_up $TARGET_PORT || die "target 啟動失敗，看 logs/target-server.log"
+      echo "target 已啟動：$HOST:${TARGET_PORT}（www=target/www，log=logs/target-requests.log）"
+      echo "  SSRF 測試請用 http://localhost:$TARGET_PORT/...（見 README「同主機例外」）";;
+    stop) kill_port $TARGET_PORT; rm -f "$RUN/target.pid"; echo "target 已停止";;
+    log) cat "$LAB/logs/target-requests.log";;
+    clear) : > "$LAB/logs/target-requests.log"; echo "target log 已清空";;
+    *) die "用法：lab target start|stop|log|clear";;
+  esac
+}
+
+cmd_case() { # name
+  [ $# -ge 1 ] || die "用法：lab case <name>"
+  d="$LAB/cases/$1"; [ -e "$d" ] && die "$d 已存在"
+  mkdir -p "$d/evidence"
+  cat > "$d/notes.md" <<EOF
+# $1
+
+- 外掛／版本：
+- 原始碼 sha256（lab fetch 產生的 SHA256）：
+- 建立時間：$(date '+%Y-%m-%d %H:%M')
+- lab doctor 結果（測試前貼上）：
+
+## 主張
+## Root cause（檔案:行號）
+## 重現步驟（raw HTTP）
+## 結果與證據（evidence/）
+## 正向／反向對照
+## 限制與未證事項
+<!-- SQL injection 類案件必填：lab doctor 顯示的「資料庫模式」與「MySQL 檔案存取模式」(off/dir/open)。
+     off 時 LOAD_FILE()/INTO OUTFILE 一律失敗，這不代表真實站台做不到。 -->
+EOF
+  echo "已建立 $d"
+}
+
+cmd_doctor() {
+  ok=0; warn() { echo "  [WARN] $*"; ok=1; }; pass() { echo "  [ OK ] $*"; }
+  echo "== lab doctor =="
+  [ -d "$SITE" ] || die "site/ 不存在，先 lab reset"
+  mode=$(db_mode); MANIFEST=$MANIFEST_SQLITE; [ $mode = mysql ] && MANIFEST=$MANIFEST_MYSQL
+  echo "  [INFO] 資料庫模式：$mode"
+  if [ $mode = mysql ]; then
+    echo "  [INFO] MySQL 檔案存取模式：$(file_mode)（off=無 FILE 權限且 secure-file-priv=NULL；dir=限 mysql/files；open=不限制）— SQLi 若涉及 LOAD_FILE／INTO OUTFILE，結論要註明此設定"
+    if is_up $MYSQL_PORT; then
+      echo "  [INFO] 實際值：secure_file_priv=$(mysql_client -N -e 'SELECT IFNULL(@@secure_file_priv,"NULL")'  2>/dev/null)；lab 帳號 FILE 權限=$(mysql_client -N -e "SELECT IF(COUNT(*)>0,'有','無') FROM mysql.user WHERE user='lab' AND File_priv='Y'" 2>/dev/null)"
+    fi
+  fi
+  # 1. core／範本檔案未被改動
+  bad=$(cd "$SITE" && shasum -a 256 -c "$MANIFEST" 2>/dev/null | grep -v ': OK$' || true)
+  [ -z "$bad" ] && pass "core 與範本檔案與 manifest 一致" || { warn "以下檔案與範本不同："; echo "$bad" | sed 's/^/         /'; }
+  # 2. 多出來的檔案（外掛目錄以外）
+  extra=$(cd "$SITE" && find . -type f ! -path './wp-content/database/*' ! -path './wp-content/uploads/*' \
+      ! -path './wp-content/plugins/*' ! -path './wp-content/themes/*' -print | sort \
+      | comm -23 - "$(awk '{print $2}' "$MANIFEST" | sort > "$LAB/tmp/.manifest-list"; echo "$LAB/tmp/.manifest-list")")
+  [ -z "$extra" ] && pass "無額外 core 檔、mu-plugin 或 drop-in" || { warn "多出的檔案（mu-plugin／drop-in？）："; echo "$extra" | sed 's/^/         /'; }
+  # 3. 啟用中的外掛
+  echo "  [INFO] 外掛：$(wpq plugin list --status=active --field=name | tr '\n' ' ')"
+  # 4. 放寬 HTTP 安全的 filter（受測外掛自己出現也要知道）
+  hits=$(grep -rln -e 'http_request_host_is_external' -e 'http_allowed_safe_ports' -e 'http_request_reject_unsafe_urls' \
+      -e "'pre_http_request'" "$SITE/wp-content" 2>/dev/null | grep -v '/sqlite-database-integration/' || true)
+  [ -z "$hits" ] && pass "wp-content 無 HTTP 安全相關 filter" || { echo "  [INFO] 下列檔案提及 HTTP 安全 filter（確認是否影響 PoC）："; echo "$hits" | sed "s|$SITE/|         |"; }
+  # 5. 設定
+  home=$(wpq option get home); [ "$home" = "$URL" ] && pass "home = $home" || warn "home = ${home}（預期 ${URL}）"
+  # 6. 監聽位址
+  lp="$WP_PORT $TARGET_PORT"; [ $mode = mysql ] && lp="$lp $MYSQL_PORT"
+  for p in $lp; do
+    l=$(lsof -nP -iTCP:$p -sTCP:LISTEN 2>/dev/null | awk 'NR>1{print $9}' | sort -u | tr '\n' ' ')
+    [ -z "$l" ] && echo "  [INFO] :$p 未監聽" || { echo "$l" | grep -qv "^127.0.0.1:$p $" && warn ":$p 監聽 $l" || pass ":$p 只綁 127.0.0.1"; }
+  done
+  [ $ok = 0 ] && echo "== 乾淨 ==" || echo "== 有警告，請先確認再採信 PoC 結果 =="
+}
+
+cmd_status() {
+  echo "lab：$LAB"
+  is_up $WP_PORT && echo "WordPress：執行中 $URL" || echo "WordPress：未啟動"
+  is_up $TARGET_PORT && echo "target：執行中 $HOST:$TARGET_PORT" || echo "target：未啟動"
+  [ -d "$SITE" ] && echo "資料庫模式：$(db_mode)"
+  is_up $MYSQL_PORT && echo "MySQL：執行中 $HOST:${MYSQL_PORT}（檔案存取模式：$(file_mode)）" || echo "MySQL：未啟動"
+  [ -d "$SITE" ] && wpq plugin list --fields=name,status,version
+}
+
+cmd_users() {
+  echo "帳號（密碼 = lab-<帳號>）：admin(administrator) editor author contributor subscriber"
+}
+
+cmd_help() { cat <<EOF
+用法：lab <指令>
+  reset [--mysql [--file=off|dir|open]]
+                         從乾淨範本重建 site/（每測一個外掛前先跑）；預設 SQLite；--mysql 改用 lab 自帶 MySQL 8.4，
+                         --file 決定 MySQL 檔案存取（預設 off：最嚴；dir：限 mysql/files；open：不限制）
+  sql [args]             以 root 開 mysql client 連到 lab 資料庫（僅 MySQL 模式）
+  setup-mysql            下載 MySQL 8.4 與帶 mysqli 的 php（固定雜湊驗證），一次性
+  rebuild-mysql-template 重新產生 MySQL 範本資料目錄與 manifest（一般不需要）
+  start | stop | status  啟停 WordPress（${URL}）與 target
+  fetch <slug> [ver]     從 WordPress.org 官方套件庫下載外掛 zip 到 dl/<slug>-<ver>/ 並解開供讀碼
+  install <zip|slug [ver]>  安裝並啟用外掛（slug 時自動 fetch）
+  login <user>           以 lab 帳號登入，cookie 存到 cookies/<user>.txt
+  users                  列出 lab 帳號
+  target start|stop|log|clear  通用請求紀錄端點 $HOST:$TARGET_PORT
+  case <name>            建立 cases/<name>/（notes.md 範本＋evidence/）
+  doctor                 檢查 lab 是否乾淨（core 未改、無 mu-plugin、無放寬 HTTP 的 filter、只綁回環）
+  rebuild-template       重新產生範本資料庫與 manifest（一般不需要）
+  wp <args>              等同 bin/wp（wp-cli，作用於 site/）
+EOF
+}
+
+c=${1:-help}; [ $# -gt 0 ] && shift
+case "$c" in
+  start) cmd_start;; stop) cmd_stop;; restart) cmd_stop; cmd_start;; reset) cmd_reset "$@";; status) cmd_status;;
+  rebuild-template) cmd_rebuild_template;; rebuild-mysql-template) cmd_rebuild_mysql_template;;
+  setup-mysql) cmd_setup_mysql;; sql) cmd_sql "$@";; fetch) cmd_fetch "$@";; install) cmd_install "$@";;
+  login) cmd_login "$@";; target) cmd_target "$@";; case) cmd_case "$@";; doctor) cmd_doctor;;
+  users) cmd_users;; wp) exec "$LAB/bin/wp" "$@";; help|-h|--help) cmd_help;;
+  *) cmd_help; exit 1;;
+esac

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>LABMARKER_RSS_TITLE</title>
+<link>http://localhost:8891/</link>
+<description>lab channel</description>
+<item>
+<title>LABMARKER_ITEM_TITLE</title>
+<description>LABMARKER_ITEM_DESC</description>
+<pubDate>Mon, 24 Nov 2026 10:00:00 GMT</pubDate>
+<enclosure url="http://localhost:8891/audio.mp3" length="12345" type="audio/mpeg"/>
+</item>
+</channel>
+</rss>

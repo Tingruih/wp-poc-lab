@@ -1,0 +1,30 @@
+# ── 刻意保留（不要排除）──────────────────────────
+# bin/（php、php-mysqli、wp-cli.phar、wp、lab、mail-catcher）
+# template/（乾淨範本 + MANIFEST.sha256）
+# scripts/、target/www/、php.ini、env.sh、wp-cli.yml
+# cases/<name>/（notes.md + evidence/）
+
+# ── 可由 `lab reset` 重建的執行站台 ─────────────────
+/site/
+
+# ── MySQL 模式：下載的 mysqld 與資料目錄（可用 lab setup-mysql / rebuild-mysql-template 重建）──
+/mysql/
+
+# ── 執行期狀態（lab 內產生，用完即丟）───────────────
+/logs/
+/tmp/
+/run/
+/mail/
+/home/
+
+# 登入 session cookie（含敏感憑證）
+/cookies/
+
+# ── 下載的外掛 zip 與解壓原始碼（不可信資料，可用 lab fetch 重抓）──
+/dl/
+
+# ── 一般雜項 ──────────────────────────────────────
+*.log
+*.pid
+*.sock
+.DS_Store
