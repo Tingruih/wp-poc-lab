@@ -1,33 +1,32 @@
-# WordPress 外掛 PoC 測試 lab
+# WordPress Plugin PoC Testing Lab
 
-乾淨、可一鍵重置的本地 WordPress，用來重現外掛漏洞 PoC。全程只綁 127.0.0.1，所有狀態都在本資料夾內，
-不寫入任何全域設定。
+A clean, resettable local WordPress environment for reproducing plugin vulnerability PoCs. All services bind only to 127.0.0.1, and all state is kept in this directory; no global settings are modified.
 
-- WordPress 7.1.4（core 已對 WordPress.org 官方 checksum 驗證）+ SQLite（預設）；也可切換成 lab 自帶的真 MySQL 8.4（見下方「MySQL 模式」）
-- PHP 8.4（static-php-cli，`bin/php`）+ wp-cli（`bin/wp-cli.phar`）
-- 站台：http://127.0.0.1:8090 ，pretty permalink 與 `/wp-json/` 可用
-- `WP_HTTP_BLOCK_EXTERNAL` 開啟：站台不會對外連線；cron 與自動更新關閉；外寄信件存到 `mail/`
+- WordPress 7.1.4 (core verified against the official WordPress.org checksums) + SQLite (default); can also use the bundled MySQL 8.4 server (see [MySQL Mode](#mysql-mode))
+- PHP 8.4 (static-php-cli, `bin/php`) + WP-CLI (`bin/wp-cli.phar`)
+- Site: http://127.0.0.1:8090, with pretty permalinks and `/wp-json/` enabled
+- `WP_HTTP_BLOCK_EXTERNAL` is enabled: the site cannot make external requests; cron and automatic updates are disabled; outgoing mail is saved to `mail/`
 
-## 指令
+## Commands
 
 ```bash
 cd /Users/tingruih/Downloads/wp-poc-lab
-./bin/lab reset                              # 1. 乾淨站台
-./bin/lab fetch some-plugin 1.2.3            # 2. 下載官方 zip → dl/some-plugin-1.2.3/（含 SHA256、src/）
-#    先讀 dl/some-plugin-1.2.3/src/ 的原始碼
-./bin/lab install some-plugin 1.2.3          # 3. 安裝並啟用（也可給本地 zip 路徑）
-./bin/lab start                              # 4. 啟動
-./bin/lab doctor                             # 5. 必須顯示「乾淨」
-./bin/lab case some-plugin-ssrf              # 6. 建立案件資料夾
-./bin/lab target start                       #    需要外連目標時
-./bin/lab login subscriber                   #    需要低權限帳號時
+./bin/lab reset                              # 1. Start with a clean site
+./bin/lab fetch some-plugin 1.2.3            # 2. Download the official ZIP to dl/some-plugin-1.2.3/ (includes SHA256 and src/)
+#    Read the source code in dl/some-plugin-1.2.3/src/ first
+./bin/lab install some-plugin 1.2.3          # 3. Install and activate (a local ZIP path is also accepted)
+./bin/lab start                              # 4. Start the site
+./bin/lab doctor                             # 5. Must report "clean"
+./bin/lab case some-plugin-ssrf              # 6. Create a case directory
+./bin/lab target start                       #    Start if an external target is needed
+./bin/lab login subscriber                   #    Log in as a low-privilege user if needed
 curl -b cookies/subscriber.txt http://127.0.0.1:8090/wp-admin/admin-ajax.php -d action=...
-./bin/lab reset                              # 7. 測完重置
+./bin/lab reset                              # 7. Reset after testing
 ```
 
-## 帳號
+## Accounts
 
-| 帳號 | 角色 | 密碼 |
+| Username | Role | Password |
 |---|---|---|
 | admin | administrator | lab-admin |
 | editor | editor | lab-editor |
@@ -35,81 +34,74 @@ curl -b cookies/subscriber.txt http://127.0.0.1:8090/wp-admin/admin-ajax.php -d 
 | contributor | contributor | lab-contributor |
 | subscriber | subscriber | lab-subscriber |
 
-範本另有一篇文章（`LABMARKER_POST`）與一個頁面（`LABMARKER_PAGE`）。
+The template also contains one post (`LABMARKER_POST`) and one page (`LABMARKER_PAGE`).
 
-## target 端點（127.0.0.1:8891）
+## Target endpoint (127.0.0.1:8891)
 
-- 任何 method 都記錄 method／path／header／body 到 `logs/target-requests.log`（`lab target log`）
-- 回應 `target/www/` 下的檔案：`feed.xml`（含 enclosure 的 RSS）、`plain.txt`、`meta.txt`、`data.json`、`index.html`，可自行新增
-- `/__redirect?to=<url>`：302 轉址；`/__status/<code>`：指定狀態碼；`/__sleep/<秒>`：延遲回應
+- Logs the method, path, headers, and body of every request to `logs/target-requests.log` (`lab target log`)
+- Serves files from `target/www/`: `feed.xml` (RSS with an enclosure), `plain.txt`, `meta.txt`, `data.json`, and `index.html`; add more files as needed
+- `/__redirect?to=<url>`: redirect with status 302; `/__status/<code>`: return the specified status code; `/__sleep/<seconds>`: delay the response
 
-## 同主機例外（SSRF 必讀）
+## Same-host exception (read before SSRF testing)
 
-站台 home 是 `127.0.0.1`。WP core 的 `wp_http_validate_url()` 對「與 home 同主機」的 URL 會**跳過私有 IP 檢查**，
-並放行 :80/:443/:8080 與 home 的 port。正式站的 home 是一般網域，不會有這個例外。
+The site's home URL is `127.0.0.1`. In WP core, `wp_http_validate_url()` **skips private-IP checks** for URLs on the same host as the home URL, and allows ports :80, :443, :8080, and the home URL's port. A production site's home URL is usually a regular domain and does not have this exception.
 
-- SSRF 目標一律用 `http://localhost:8891/...`：主機名和 home 不同，會走完整私有 IP 檢查，行為等同正式站
-- 不要用 `127.0.0.1:...` 當目標，也不要把 target 開在 8080，否則容易得到 lab 才有的假陽性
+- Always use `http://localhost:8891/...` as the SSRF target: it has a different hostname from the home URL, so the full private-IP checks run, matching production behavior
+- Do not use `127.0.0.1:...` as the target or run the target on port 8080; either can produce a lab-only false positive
 
-## lab doctor 檢查項目
+## `lab doctor` checks
 
-1. site/ 內 core 與範本檔案和 `template/MANIFEST.sha256` 一致（偵測 core 被改）
-2. 沒有多出的 mu-plugin、drop-in 或 core 檔
-3. 列出啟用中的外掛
-4. 掃描 wp-content 是否有放寬 HTTP 安全的 filter（`http_request_host_is_external`、`http_allowed_safe_ports`、
-   `http_request_reject_unsafe_urls`、`pre_http_request`）；受測外掛自己出現時也會列出，送件前要說明是否影響結論
-5. home 設定正確，服務只綁 127.0.0.1（MySQL 模式另含 :33306）
-6. MySQL 模式：印出資料庫模式、檔案存取模式，以及 mysqld 實際的 `secure_file_priv` 與 `lab` 帳號 `FILE` 權限
+1. Core and template files in `site/` match `template/MANIFEST.sha256` (detects core modifications)
+2. No unexpected mu-plugins, drop-ins, or core files are present
+3. Lists active plugins
+4. Scans `wp-content` for filters that weaken HTTP security (`http_request_host_is_external`, `http_allowed_safe_ports`, `http_request_reject_unsafe_urls`, `pre_http_request`). Filters found in the tested plugin are also reported; explain whether they affect your conclusion when submitting a report
+5. Verifies the home URL and that services bind only to 127.0.0.1 (also checks :33306 in MySQL mode)
+6. In MySQL mode, reports the database mode, file-access mode, and the actual `secure_file_priv` setting and `FILE` privilege for the `lab` account
 
-## MySQL 模式
+## MySQL mode
 
-有些外掛依賴 MySQL 專屬行為（`SLEEP()`、`information_schema`、FULLTEXT、`ON DUPLICATE KEY` 等），SQLite 翻譯層會不同，這時改用真 MySQL：
+Some plugins depend on MySQL-specific behavior (`SLEEP()`, `information_schema`, FULLTEXT, `ON DUPLICATE KEY`, etc.) that may differ in the SQLite translation layer. Use the bundled MySQL server in those cases:
 
 ```bash
-./bin/lab setup-mysql              # 一次性：下載 MySQL 8.4.13 與帶 mysqli 的 php 到 lab/ 內（固定雜湊驗證）
-./bin/lab rebuild-mysql-template   # 一次性：建立 MySQL 範本資料目錄與 template/MANIFEST.mysql.sha256
-./bin/lab reset --mysql            # 之後每次：乾淨的 MySQL 站台（不加 --mysql 就是 SQLite）
-./bin/lab reset --mysql --file=dir # 需要測 LOAD_FILE／INTO OUTFILE 時，見下方「檔案讀寫開關」
+./bin/lab setup-mysql              # One-time: download MySQL 8.4.13 and PHP with mysqli into the lab (verified against fixed hashes)
+./bin/lab rebuild-mysql-template   # One-time: create the MySQL template data directory and template/MANIFEST.mysql.sha256
+./bin/lab reset --mysql            # Thereafter: start with a clean MySQL site (omit --mysql for SQLite)
+./bin/lab reset --mysql --file=dir # For testing LOAD_FILE/INTO OUTFILE; see "File access modes" below
 ./bin/lab start && ./bin/lab doctor
-./bin/lab sql -e "SELECT ..."      # root 連到 lab 資料庫；./bin/wp db query 也可用
+./bin/lab sql -e "SELECT ..."      # Connect to the lab database as root; ./bin/wp db query also works
 ```
 
-- mysqld 只綁 127.0.0.1:33306，socket、資料、log 全在 lab 內；DB 帳號 `lab`/`lab`（root 無密碼，僅 socket）
-- 模式由 `site/wp-content/db.php` 是否存在判斷；`lab stop` 會一併停掉 mysqld，`lab reset` 會用範本資料目錄覆蓋 `mysql/data`
-- MySQL 模式用 `bin/php-mysqli`（static-php-cli bulk，PHP 8.4.8，有 mysqli），SQLite 模式仍用 `bin/php`（8.4.23）；
-  兩者小版本不同，送件時請在報告註明所用模式與版本
-- 範本檔案與 SQLite 模式相同，只差：拿掉 sqlite-database-integration／db.php，換成 `template/wp-config-mysql.php`
+- `mysqld` binds only to 127.0.0.1:33306; its socket, data, and logs are all inside the lab. Database credentials are `lab`/`lab` (root has no password and can connect only via the socket)
+- The mode is determined by whether `site/wp-content/db.php` exists. `lab stop` also stops `mysqld`, and `lab reset` replaces `mysql/data` with the template data directory
+- MySQL mode uses `bin/php-mysqli` (static-php-cli bulk, PHP 8.4.8, with mysqli); SQLite mode continues to use `bin/php` (8.4.23). The minor versions differ, so report the mode and version used when submitting a report
+- The template files are the same as in SQLite mode, except that sqlite-database-integration and `db.php` are removed and `template/wp-config-mysql.php` is used instead
 
-### 檔案讀寫開關（`--file=off|dir|open`）⚠ SQL injection 案件必讀
+### File access modes (`--file=off|dir|open`) Read before SQL injection testing
 
-MySQL 能透過 `LOAD_FILE()` 與 `INTO OUTFILE` 讀寫伺服器磁碟上的檔案，能不能用取決於**兩個**條件，缺一不可：
-(1) 資料庫帳號有 `FILE` 權限；(2) `secure_file_priv` 允許該路徑。真實站台的設定五花八門，所以 lab 做成開關：
+MySQL can read and write files on the server using `LOAD_FILE()` and `INTO OUTFILE`. This requires **both** of the following:
+(1) the database account has the `FILE` privilege; and (2) `secure_file_priv` permits access to the path. Since production configurations vary, the lab provides these modes:
 
-| 模式 | `secure_file_priv` | `lab` 帳號 `FILE` 權限 | 結果 |
+| Mode | `secure_file_priv` | `FILE` privilege for `lab` | Result |
 |---|---|---|---|
-| `off`（**預設**） | `NULL` | 無 | `LOAD_FILE()` 回 NULL、`INTO OUTFILE` 報 `ERROR 1227`；最嚴，近似一般託管 |
-| `dir` | `mysql/files/` | 有 | 只能讀寫 `mysql/files/` 內的檔案；目錄外報 `ERROR 1290` |
-| `open` | 空字串（不限制） | 有 | mysqld（以你的使用者身分執行）能讀寫的任何路徑；最寬，近似「DB 以高權限跑」的站台 |
+| `off` (**default**) | `NULL` | No | `LOAD_FILE()` returns NULL; `INTO OUTFILE` reports `ERROR 1227`. Most restrictive; approximates typical shared hosting |
+| `dir` | `mysql/files/` | Yes | Can read and write only files inside `mysql/files/`; paths outside it report `ERROR 1290` |
+| `open` | Empty string (unrestricted) | Yes | `mysqld` can read and write any path accessible to the user running it. Least restrictive; approximates a site where the database runs with elevated privileges |
 
-- 設定用 `lab reset --mysql --file=<模式>` 決定，存於 `mysql/file-mode`；之後 `lab start`、`lab doctor`、`lab status` 都讀同一份。
-  **每次 `lab reset` 都會重設**：不帶 `--file` 就是 `off`，所以要測檔案讀寫時，每次 reset 都要重新指定
-- `lab doctor` 會印出目前模式，以及從 mysqld 實際查到的 `secure_file_priv` 與 `FILE` 權限（兩者必須和預期一致才採信結果）
-- `--file` 只適用於 `--mysql`；SQLite 沒有這兩個函式，等同不支援
-- `lab reset` 會清空 `tmp/`，要讀的測試檔請放在 reset 之後才建立，或放在 `mysql/files/`（`dir` 模式）
-- `open` 模式下 `INTO OUTFILE` 可以寫進 `site/`，`lab doctor` 會把新增的檔案列為警告（不得為了讓 PoC 成立而改 site）；用完請 `lab reset`
+- Set the mode with `lab reset --mysql --file=<mode>`. It is stored in `mysql/file-mode` and reused by `lab start`, `lab doctor`, and `lab status`. **Every `lab reset` resets this setting:** omitting `--file` selects `off`, so specify it again after every reset when testing file access
+- `lab doctor` reports the selected mode and the actual `secure_file_priv` and `FILE` privilege queried from `mysqld`. Both must match expectations before you can rely on the results
+- `--file` applies only with `--mysql`; SQLite does not provide these functions and does not support these tests
+- `lab reset` clears `tmp/`. Create test files after resetting, or put them in `mysql/files/` when using `dir` mode
+- In `open` mode, `INTO OUTFILE` can write into `site/`. `lab doctor` reports added files as warnings. Do not modify `site/` to make a PoC work; run `lab reset` after testing
 
-**撰寫報告時的規則**
-- **`off` 下沒有讀寫檔案，不能當作「這個 SQL injection 做不到讀寫檔案」的證據**——真實站台可能允許。
-  只能寫成「在 off（無 FILE 權限）設定下未能重現；是否可行取決於目標站台的 `FILE` 權限與 `secure_file_priv`」
-- 主張「可讀寫檔案」時，必須用 `dir` 或 `open` 重現，並在 `notes.md`「限制與未證事項」寫明所用模式與其前提
-  （Patchstack 審查者會問真實站台是否常見這種設定；通常需要 `FILE` 權限，在多數託管環境並不成立）
-- 每個 SQL injection 案件的 `notes.md`（`lab case` 產生的範本已加上提示）都要記錄：資料庫模式（sqlite／mysql）、
-  檔案存取模式（off／dir／open）、MySQL 版本，以及 `lab doctor` 的輸出
+**Reporting requirements**
 
-## 注意
+- **A failed file read or write in `off` mode is not evidence that the SQL injection cannot read or write files**; a production site may allow it. Report only that it could not be reproduced with `off` (no `FILE` privilege), and that feasibility depends on the target site's `FILE` privilege and `secure_file_priv`
+- To claim that files can be read or written, reproduce it in `dir` or `open` mode and document the mode and its prerequisites in the "Limitations and unverified claims" section of `notes.md`. Patchstack reviewers may ask how common those settings are in production; the `FILE` privilege is usually required and is unavailable on many shared-hosting environments
+- For every SQL injection case, record the database mode (sqlite/mysql), file-access mode (off/dir/open), MySQL version, and `lab doctor` output in `notes.md` (the template generated by `lab case` already includes a reminder)
 
-- `nonce`：wp-cli 產生的 nonce 和瀏覽器 session 不同（nonce 綁 session token），需要 nonce 的 PoC 請用
-  `lab login` 取得 cookie 後，從頁面 HTML 或 REST 回應中取 nonce
-- `dl/` 內是不可信的第三方程式碼，只讀不執行；只能透過 `lab install` 安裝進 site/
-- `. ./env.sh` 會把該 shell 的 HOME 改成 `lab/home`；一般使用直接呼叫 `./bin/lab`、`./bin/wp` 即可，不需 source
-- 改了範本（例如想預裝某個主題）後執行 `./bin/lab stop && ./bin/lab rebuild-template` 重產 DB 與 manifest
+## Notes
+
+- `nonce`: A nonce generated by WP-CLI differs from one in a browser session because a nonce is tied to a session token. If your PoC requires a nonce, use `lab login` to obtain a cookie, then retrieve the nonce from page HTML or a REST response
+- Code in `dl/` is untrusted third-party code: read it, but do not execute it. Install plugins only through `lab install` into `site/`
+- Running `. ./env.sh` changes that shell's `HOME` to `lab/home`. Normally, call `./bin/lab` and `./bin/wp` directly; there is no need to source the file
+- After changing the template (for example, to preinstall a theme), run `./bin/lab stop && ./bin/lab rebuild-template` to regenerate the database and manifest
